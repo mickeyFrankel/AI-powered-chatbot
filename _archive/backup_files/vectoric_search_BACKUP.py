@@ -109,9 +109,151 @@ class VectorDBQASystem:
             )
             print(f"Created new collection: {self.collection_name}")
     
+    def reset_database(self):
+        """Reset database by deleting and recreating collection"""
+        if hasattr(self, 'chat_history'):
+            self.chat_history = []
+        
+        try:
+            self.client.delete_collection(self.collection_name)
+        except:
+            pass  # Collection might not exist
+        
+        self.collection = self.client.create_collection(
+            name=self.collection_name,
+            metadata={"hnsw:space": "cosine"}
+        )
+    
+    def _preprocess_dataframe(self, df: pd.DataFrame, source_name: str = "") -> pd.DataFrame:
+        """Clean and optimize DataFrame before ingestion"""
+        print(f"\n🧹 Preprocessing {source_name}...")
+        print(f"   Initial: {len(df)} rows × {len(df.columns)} columns")
+        
+        original_cols = len(df.columns)
+        original_rows = len(df)
+        
+        # 1. Remove completely empty columns (100% null)
+        empty_cols = df.columns[df.isnull().all()].tolist()
+        if empty_cols:
+            df = df.drop(columns=empty_cols)
+            print(f"   ✂️  Removed {len(empty_cols)} empty columns: {empty_cols[:3]}..." if len(empty_cols) > 3 else f"   ✂️  Removed {len(empty_cols)} empty columns: {empty_cols}")
+        
+        # 2. Remove sparse columns (>95% empty) BUT protect important fields
+        sparse_threshold = 0.95
+        important_patterns = ['phone', 'mobile', 'tel', 'email', 'mail', 'address', 'addr']
+        sparse_cols = []
+        
+        for col in df.columns:
+            null_ratio = df[col].isnull().sum() / len(df)
+            if null_ratio > sparse_threshold:
+                # Check if it's an important field that should be kept
+                col_lower = col.lower()
+                is_important = any(pattern in col_lower for pattern in important_patterns)
+                if not is_important:
+                    sparse_cols.append(col)
+        
+        if sparse_cols:
+            df = df.drop(columns=sparse_cols)
+            print(f"   ✂️  Removed {len(sparse_cols)} sparse columns (>95% empty)")
+        
+        # 3. Remove low-value metadata columns
+        low_value_patterns = ['id', 'uuid', 'guid', 'key', 'index', 'row_num', 'created_at', 'updated_at', 'timestamp', 'date_added', 'last_modified']
+        metadata_cols = []
+        for col in df.columns:
+            col_lower = col.lower()
+            if any(pattern in col_lower for pattern in low_value_patterns):
+                # Keep if it looks like a phone ("mobile_id" might be "mobile identifier")
+                if 'phone' not in col_lower and 'mobile' not in col_lower and 'tel' not in col_lower:
+                    metadata_cols.append(col)
+        
+        if metadata_cols:
+            df = df.drop(columns=metadata_cols)
+            print(f"   ✂️  Removed {len(metadata_cols)} metadata columns")
+        
+        # 4. Trim whitespace from all string columns
+        for col in df.columns:
+            if df[col].dtype == 'object':  # String columns
+                df[col] = df[col].apply(lambda x: x.strip() if isinstance(x, str) else x)
+        
+        # 5. Remove duplicate rows (exact duplicates)
+        duplicates = df.duplicated().sum()
+        if duplicates > 0:
+            df = df.drop_duplicates()
+            print(f"   ✂️  Removed {duplicates} duplicate rows")
+        
+        # 6. Consolidate phone columns (prioritize 'value' over 'type/label')
+        phone_cols = [col for col in df.columns if 'phone' in col.lower() or 'mobile' in col.lower() or 'tel' in col.lower()]
+        if len(phone_cols) > 1:
+            # Sort to prioritize columns with 'value', 'number', or numeric data
+            value_cols = [col for col in phone_cols if 'value' in col.lower() or 'number' in col.lower()]
+            type_cols = [col for col in phone_cols if 'type' in col.lower() or 'label' in col.lower()]
+            other_cols = [col for col in phone_cols if col not in value_cols and col not in type_cols]
+            
+            # Prioritize: value columns > other columns > type columns (last)
+            sorted_phone_cols = value_cols + other_cols + type_cols
+            
+            # Create single 'phone' column, filtering out non-numeric values
+            def get_phone_value(row):
+                for col in sorted_phone_cols:
+                    val = row[col]
+                    if pd.notna(val) and str(val).strip():
+                        val_str = str(val).strip()
+                        # Skip if it looks like a label (e.g., "Mobile", "נייד")
+                        # Phone numbers must contain at least one digit
+                        if any(c.isdigit() for c in val_str):
+                            return val
+                return None
+            
+            df['phone'] = df[sorted_phone_cols].apply(get_phone_value, axis=1)
+            
+            # Drop original phone columns
+            df = df.drop(columns=phone_cols)
+            print(f"   🔗 Consolidated {len(phone_cols)} phone columns into 'phone'")
+        elif len(phone_cols) == 1:
+            # Rename single phone column to 'phone'
+            df = df.rename(columns={phone_cols[0]: 'phone'})
+            print(f"   🔗 Renamed '{phone_cols[0]}' to 'phone'")
+        
+        # 7. Remove rows that are mostly empty (>90% null)
+        row_null_threshold = 0.9
+        rows_to_keep = []
+        for idx, row in df.iterrows():
+            null_ratio = row.isnull().sum() / len(row)
+            if null_ratio < row_null_threshold:
+                rows_to_keep.append(idx)
+        
+        removed_rows = len(df) - len(rows_to_keep)
+        if removed_rows > 0:
+            df = df.loc[rows_to_keep]
+            print(f"   ✂️  Removed {removed_rows} rows with insufficient data")
+        
+        # 8. Reorder columns: put important ones first
+        priority_cols = ['name', 'phone', 'email', 'address', 'company', 'title', 'notes']
+        remaining_cols = [col for col in df.columns if col not in priority_cols]
+        ordered_cols = [col for col in priority_cols if col in df.columns] + remaining_cols
+        df = df[ordered_cols]
+        
+        cols_removed = original_cols - len(df.columns)
+        rows_removed = original_rows - len(df)
+        
+        print(f"   ✅ Final: {len(df)} rows × {len(df.columns)} columns")
+        print(f"   📊 Reduced by {cols_removed} columns and {rows_removed} rows")
+        print(f"   💾 Data size reduction: ~{(cols_removed + rows_removed) / (original_cols + original_rows) * 100:.1f}%\n")
+        
+        return df
+    
     def read_csv(self, file_path: str) -> List[Dict[str, Any]]:
-        """Read CSV file and return list of documents"""
+        """Read CSV file and return list of documents with phone number fixing"""
         df = pd.read_csv(file_path, encoding='utf-8')
+        
+        # PREPROCESS: Clean and optimize
+        df = self._preprocess_dataframe(df, source_name=Path(file_path).name)
+        
+        # FIX PHONE NUMBERS BEFORE PROCESSING
+        for col in df.columns:
+            if 'phone' in col.lower() or 'mobile' in col.lower() or 'tel' in col.lower():
+                df[col] = df[col].apply(self._fix_phone_number)
+        
         documents = []
         
         for idx, row in df.iterrows():
@@ -132,13 +274,47 @@ class VectorDBQASystem:
         
         return documents
     
+    def _fix_phone_number(self, value):
+        """Convert scientific notation to proper phone format"""
+        if pd.isna(value) or value == '':
+            return value
+        
+        value_str = str(value).strip()
+        
+        # Detect scientific notation (9.73E+11, 5.42e+08)
+        if 'e+' in value_str.lower() or 'e-' in value_str.lower():
+            try:
+                # Convert to integer
+                num = int(float(value_str))
+                result = str(num)
+                
+                # Israeli phone: 9-10 digits, add leading 0 if missing
+                if len(result) in [9, 10]:
+                    if not result.startswith('0'):
+                        result = '0' + result
+                
+                print(f"Fixed phone: {value_str} → {result}")
+                return result
+            except (ValueError, OverflowError):
+                return value
+        
+        return value
+    
     def read_excel(self, file_path: str) -> List[Dict[str, Any]]:
-        """Read Excel file and return list of documents"""
+        """Read Excel file and return list of documents with phone number fixing"""
         workbook = load_workbook(file_path, read_only=True)
         documents = []
         
         for sheet_name in workbook.sheetnames:
             df = pd.read_excel(file_path, sheet_name=sheet_name)
+            
+            # PREPROCESS: Clean and optimize
+            df = self._preprocess_dataframe(df, source_name=f"{Path(file_path).name}/{sheet_name}")
+            
+            # FIX PHONE NUMBERS BEFORE PROCESSING
+            for col in df.columns:
+                if 'phone' in col.lower() or 'mobile' in col.lower() or 'tel' in col.lower():
+                    df[col] = df[col].apply(self._fix_phone_number)
             
             for idx, row in df.iterrows():
                 text_parts = []
@@ -240,6 +416,17 @@ class VectorDBQASystem:
             return self.read_txt(str(file_path))
         else:
             raise ValueError(f"Unsupported file format: {extension}")
+    
+    def ingest_file(self, file_path: str) -> dict:
+        """Load a file and add its documents to the database. Returns ingestion report."""
+        documents = self.load_file(file_path)
+        self.add_documents(documents)
+        
+        return {
+            'documents_added': len(documents),
+            'file': Path(file_path).name,
+            'total_in_db': self.collection.count()
+        }
     
     def add_documents(self, documents: List[Dict[str, Any]]):
         """Add documents to ChromaDB with deterministic IDs; skip existing rows."""
@@ -422,27 +609,50 @@ class VectorDBQASystem:
     
     def search_full_text(self, keyword: str, limit: int = 50) -> list[dict]:
         """Search for keyword across ALL document text with highlighted context"""
-        keyword_norm = self._normalize(keyword).upper()
+        # Common Hebrew profession synonyms
+        synonyms = {
+            'עורך דין': ['עורך דין', 'עו"ד', 'עוד', 'lawyer', 'attorney'],
+            'עו"ד': ['עורך דין', 'עו"ד', 'עוד', 'lawyer', 'attorney'],
+            'רופא': ['רופא', 'ד"ר', 'דר', 'doctor', 'dr'],
+            'דוקטור': ['רופא', 'ד"ר', 'דר', 'doctor', 'dr', 'דוקטור'],
+        }
+        
+        # Check if keyword has synonyms
+        search_terms = synonyms.get(keyword.strip(), [keyword])
         
         all_data = self.collection.get(include=["documents", "metadatas"])
         documents = all_data.get("documents", [])
         metadatas = all_data.get("metadatas", [])
         
         matches = []
-        for doc, meta in zip(documents, metadatas):
-            doc_norm = self._normalize(doc).upper()
-            if keyword_norm in doc_norm:
-                # Extract context around the keyword
-                context = self._extract_keyword_context(doc, keyword)
-                
-                matches.append({
-                    'document': doc,
-                    'metadata': meta,
-                    'name': meta.get('name', 'Unknown'),
-                    'keyword_context': context  # WHERE the keyword was found
-                })
+        seen_names = set()  # Avoid duplicates
         
-        return matches[:limit]
+        for search_term in search_terms:
+            keyword_norm = self._normalize(search_term).upper()
+            
+            for doc, meta in zip(documents, metadatas):
+                name = meta.get('name', 'Unknown')
+                if name in seen_names:
+                    continue
+                    
+                doc_norm = self._normalize(doc).upper()
+                if keyword_norm in doc_norm:
+                    seen_names.add(name)
+                    # Extract context around the keyword
+                    context = self._extract_keyword_context(doc, search_term)
+                    
+                    matches.append({
+                        'document': doc,
+                        'metadata': meta,
+                        'name': name,
+                        'keyword_context': context,
+                        'matched_term': search_term  # Which variant matched
+                    })
+                    
+                    if len(matches) >= limit:
+                        return matches
+        
+        return matches
     
     def _extract_keyword_context(self, text: str, keyword: str, window: int = 100) -> str:
         """Extract snippet showing where keyword appears in text"""
@@ -732,6 +942,16 @@ class AdvancedVectorDBQASystem(VectorDBQASystem):
         qa_system = self
         
         @tool
+        def count_documents() -> dict:
+            """Get the total number of contacts/documents in the database.
+            This is the authoritative count - use this when user asks 'how many contacts'."""
+            total = qa_system.collection.count()
+            return {
+                "total_contacts": total,
+                "message": f"There are {total:,} contacts in the database."
+            }
+        
+        @tool
         def count_by_prefix(letter: str) -> dict:
             """Count contacts starting with a specific letter."""
             count = qa_system.count_by_prefix(letter)
@@ -784,22 +1004,49 @@ class AdvancedVectorDBQASystem(VectorDBQASystem):
         @tool
         def search_keyword(keyword: str, limit: int = 50) -> dict:
             """Search for exact keyword across all contact data (case-insensitive).
-            Automatically shows WHERE the keyword was found in each contact."""
+            Returns structured results with name, phone, and WHERE the keyword was found.
+            When user says 'all' or 'anyone', increase limit to 100."""
             results = qa_system.search_full_text(keyword, limit=limit)
             
-            # Format with automatic context display
+            # FORCE structured output that GPT-4 must display
             formatted = []
             for r in results:
-                formatted.append({
-                    'name': r['name'],
-                    'context': r['keyword_context'],  # Automatically included
-                    'phone': r['metadata'].get('phone_1___value') or r['metadata'].get('phone_2___value'),
-                    'email': r['metadata'].get('e_mail_1___value'),
-                })
+                meta = r['metadata']
+                
+                # Extract phone (try multiple field names) and format properly
+                phone = None
+                for field in meta:
+                    if 'phone' in field.lower() and 'value' in field:
+                        phone_raw = meta[field]
+                        if phone_raw:
+                            # Convert to string and remove scientific notation
+                            phone = str(phone_raw).replace('.0', '')
+                            # Format as phone number
+                            if phone and phone != 'nan' and len(phone) > 5:
+                                break
+                        phone = None
+                
+                # Extract email
+                email = None
+                for field in meta:
+                    if 'mail' in field.lower() and 'value' in field:
+                        email = meta[field]
+                        if email and str(email).strip() and str(email) != 'nan':
+                            break
+                        email = None
+                
+                # CRITICAL: Create a display string that FORCES context to show
+                context_snippet = r['keyword_context'][:120].strip()
+                display_line = f"{r['name']} | Phone: {phone or 'N/A'}"
+                if context_snippet and keyword.strip() in context_snippet:
+                    display_line += f" | Found in: {context_snippet}"
+                
+                formatted.append(display_line)
             
             return {
                 "found": len(results),
                 "keyword": keyword,
+                "instruction": "Display each result exactly as provided. DO NOT omit the 'Found in:' part.",
                 "results": formatted
             }
         
@@ -927,6 +1174,8 @@ Choose the most appropriate tool based on the query intent. You have access to:
 - For queries about quantities, use counting/statistics tools first
 - For category searches (professions, keywords), use search_keyword
 - For personal names and relationships, use semantic search
+- **When user says 'all', 'anyone', 'everyone', or 'כל', use limit=100 in search_keyword**
+- **Always display the 'found_in' field to show WHERE the keyword was found**
 - Provide context when displaying search results
 
 When the user asks for contact information (phone, email, address), use the search tool and provide the information found.
