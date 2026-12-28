@@ -1,0 +1,6 @@
+First Name,Middle Name,Last Name,Organization Name,Labels,E-mail 1 - Label,E-mail 1 - Value,Phone 1 - Label,Phone 1 - Value
+Sample,,PersonOne,Example Corp,* myContacts,Home,sample1@example.com,Mobile,050-000-0001
+Sample,B,PersonTwo,,* myContacts,Work,sample2@example.com,Mobile,050-000-0002
+Demo,,PersonThree,Example Ltd,* myContacts,,,Mobile,050-000-0003
+דוגמה,,בדיקה,,* myContacts,,,Mobile,050-000-0004
+Test,,Plumber,Example Plumbing,* myContacts,Work,sample5@example.com,Work,050-000-0005

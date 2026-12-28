@@ -1,9 +1,27 @@
+# Secrets
 .env
-contacts.csv
-PAT.txtchroma_db/
+.env.*
+!.env.example
+PAT.txt
+
+# Personal data: never commit
+contacts*.csv
+*_contacts.csv
+!data/sample_contacts.csv
+export.json
+tests/test_real_data.py
+
+# Databases and vector stores
+postgres_data/
+chroma_db/
 chatbot_db/
 contacts_db/
+databases/vector/*
+!databases/vector/.gitkeep
+*.sqlite3
+*.dump
+
+# Tooling
 .venv/
 __pycache__/
 .DS_Store
-.env*
